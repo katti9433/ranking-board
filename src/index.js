@@ -23,8 +23,29 @@ export default {
 
 // Unity側とCloudflare側で同じ値にしてください。
 // これが違うとtokenを復号・検証できません。
-const SECRET = "K_world_W"; // 好きな暗号キー(例：ANGOU_KEY)
+const SECRET = "secretKey"; // 好きな暗号キー(例：ANGOU_KEY)
 
+const boardNames = [
+  "Level",
+  "Endless",
+  "Speedrun_Normal",
+  "Speedrun_Hard",
+  "Speedrun_Nightmare",
+  "Kill_Class1",
+  "Kill_Class2",
+  "Kill_Class3",
+  "Kill_Class4",
+  "Kill_Class5",
+  "Kill_Class6",
+];
+
+function getJapanWeek() {
+  const d = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  const days = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - days);
+  return d.toISOString().slice(0,10);
+}
+  
 // tokenを受け取って、復号・検証・D1保存まで行う処理です。
 async function submitToken(url, env) {
   try {
@@ -59,13 +80,9 @@ async function submitToken(url, env) {
       }, 400);
     }
 
-    // サーバー側でも同じ署名を作り直します。
-    const expectedSignature =
-      createSignature(
-        parsed.name,
-        parsed.score,
-        parsed.time
-      );
+    // サーバー側でも同じ署名を作り直します。Prepare "body" content to rebuild the "Key" for checking.
+    const body = payload.slice(11);
+    const expectedSignature = createSignature(body);
 
     // Unity側で作った署名と一致しなければ改ざん扱いにします。
     if (expectedSignature !== parsed.signature) {
@@ -75,59 +92,49 @@ async function submitToken(url, env) {
       }, 400);
     }
 
-    // payload内の日時をD1に保存する形式へ変換します。
-    const createdAt =
-      formatTimestamp(parsed.time);
+    for (const row of parsed.records) {
+      const members = decodeMembers(row.namesHex);
+      if (members === null || members.length === 0 ||
+          new Set(members).size !== members.length) {
 
-    // 既に同じユーザーのスコアがあるか確認します。
-    const existing =
-      await env.DB.prepare(`
-        SELECT score
-        FROM scores
-        WHERE user_name = ?
-      `)
-      .bind(parsed.name)
-      .first();
+        return json({
+          ok:false,
+          error: "invalid members"
+        },400);
+      }
 
-    // 初登録ならそのまま保存します。
-    if (!existing) {
-      await env.DB.prepare(`
-        INSERT INTO scores
-        (
-          user_name,
-          score,
-          created_at
-        )
-        VALUES (?, ?, ?)
-      `)
-      .bind(
-        parsed.name,
-        parsed.score,
-        createdAt
-      )
-      .run();
+      row.teamKey = JSON.stringify(members.sort());
     }
-    // 既に登録済みの場合は、自己ベストを超えた時だけ更新します。
-    else if (parsed.score > existing.score) {
-      await env.DB.prepare(`
-        UPDATE scores
-        SET
-          score = ?,
-          created_at = ?
-        WHERE user_name = ?
-      `)
-      .bind(
-        parsed.score,
-        createdAt,
-        parsed.name
-      )
-      .run();
-    }
-
-    // 登録後、最新ランキングを返します。
-    return getRanking(env);
+      
+    // Check week Time
+    const currentWeek = getJapanWeek();
+    const writes = [];
+    for (const row of parsed.records) {
+      const board = boardNames[row.boardId];
+      const isSpeedrun = board.startsWith("Speedrun_");
+      if (isSpeedrun && parsed.week !== currentWeek) continue;
+      if (board.startsWith("Kill_") && row.score === 0) continue;
+      const week = isSpeedrun ? currentWeek : "Permanent";
+      const better = isSpeedrun ? "<" : ">";
+      const stmt = env.DB.prepare(`
+        INSERT INTO leaderboard_scores
+          (leaderboard, week, members, score)
+        VALUES (?,?,?,?)
+        ON CONFLICT (leaderboard, week, members)
+        DO UPDATE SET
+          score = excluded.score,
+          created_at = CURRENT_TIMESTAMP
+        WHERE excluded.score ${better} leaderboard_scores.score
+    `).bind(board, week, row.teamKey, row.score);
+    writes.push(stmt);
   }
-  catch (e) {
+  if (writes.length > 0) {
+    await env.DB.batch(writes);
+  }
+    
+  return getRanking(env);
+  
+  } catch (e) {
     // 予期しないエラーが起きた時の返答です。
     return json({
       ok: false,
@@ -164,60 +171,90 @@ function decrypt(hex) {
   return result;
 }
 
+// Turn to name text
+function decodeName(hex) {
+  if (hex.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(hex)) {
+    return null;
+  }
+
+  const bytes = new Uint8Array(hex.length / 2);
+
+  for (let i = 0; i < hex.length; i += 2) {
+    bytes[i / 2] = parseInt(hex.slice(i, i + 2), 16 );
+  }
+    
+  try {
+    const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    
+    return name.trim() === "" ? null : name;
+  } catch {
+    return null;
+  }
+}
+
+function decodeMembers(text) {
+  if (text === "") return [];
+  const names = text.split(",").map(decodeName);
+  return names.includes(null) ? null : names;
+}
+
 // 復号したpayloadからデータを取り出します。
 // 形式: 名前長3桁 + 名前 + スコア8桁 + 時刻12桁 + 署名10桁
 function parsePayload(payload) {
-  // 最低限必要な長さがなければ無効です。
-  if (payload.length < 3 + 8 + 12 + 10) {
+  const data = payload.split("/");
+  const classCount = 6;
+  if (data.length !== 12 + classCount) {
     return null;
   }
-
-  // 先頭3桁が名前の長さです。
-  const nameLength = parseInt(payload.substring(0, 3), 10);
-
-  // 名前長が変なら無効です。
-  if (isNaN(nameLength) || nameLength < 1 || nameLength > 999) {
+  if (!/^[0-9]{10}$/.test(data[0])) {
     return null;
   }
-
-  // payload全体の長さが想定と一致するか確認します。
-  const expectedLength = 3 + nameLength + 8 + 12 + 10;
-
-  if (payload.length !== expectedLength) {
+  if (!data[1] || data[1].includes(",") || data[1].length > 999) {
     return null;
   }
-
-  // 名前を取り出します。
-  const name = payload.substring(3, 3 + nameLength);
-
-  const scoreStart = 3 + nameLength;
-
-  // スコア、時刻、署名を取り出します。
-  const score = parseInt(payload.substring(scoreStart, scoreStart + 8), 10);
-  const time = payload.substring(scoreStart + 8, scoreStart + 20);
-  const signature = parseInt(payload.substring(scoreStart + 20, scoreStart + 30), 10);
-
-  // 数値として読めなければ無効です。
-  if (isNaN(score) || isNaN(signature)) {
-    return null;
+  const pairs = data.slice(1,11);
+  for (let i = 12; i < data.length; i++) {
+    pairs.push(data[1], data[i]);
+  }
+  const records = [];
+  for (let i= 0; i < pairs.length; i += 2) {
+    const boardId = i / 2;
+    const namesHex = pairs[i];
+    const scoreText = pairs[i + 1];
+    if (!/^[0-9]+$/.test(scoreText)) {
+      return null;
+    }
+    const score = Number(scoreText);
+    if (!Number.isSafeInteger(score)) {
+      return null;
+    }
+    if (boardId >= 1 && boardId <= 4 && score === 0) {
+      continue;
+    }
+    if (namesHex === "") {
+      return null;
+    }
+    records.push({
+      boardId,
+      namesHex,
+      score
+    });
   }
 
-  return { name, score, time, signature };
-}
+  return {
+    signature: Number(data[0]),
+    week: data[11],
+    records
+  };
+    }
 
-// Unity側と同じ計算で署名を作ります。
+// Unity側と同じ計算で署名を作ります。(Unity same key build logic)
 // scoreやnameが改ざんされると、この値が一致しなくなります。
-function createSignature(name, score, time) {
+function createSignature(body) {
   let value = 173 | 0;
 
-  for (let i = 0; i < name.length; i++) {
-    value = ((value * 31) + name.charCodeAt(i)) | 0;
-  }
-
-  value = ((value * 97) + score) | 0;
-
-  for (let i = 0; i < time.length; i++) {
-    value = ((value * 17) + time.charCodeAt(i)) | 0;
+  for (let i = 0; i < body.length; i++) {
+    value = ((value * 31) + body.charCodeAt(i)) | 0;
   }
 
   for (let i = 0; i < SECRET.length; i++) {
@@ -231,38 +268,43 @@ function createSignature(name, score, time) {
   return value % 1000000000;
 }
 
-// payload内の時刻を保存用の文字列に変換します。
-// 例: 202606241211 → 2026-06-24T12:11:00.000Z
-function formatTimestamp(time) {
-  const year = time.substring(0, 4);
-  const month = time.substring(4, 6);
-  const day = time.substring(6, 8);
-  const hour = time.substring(8, 10);
-  const minute = time.substring(10, 12);
-
-  return `${year}-${month}-${day}T${hour}:${minute}:00.000Z`;
-}
-
 // ランキングをD1から取得します。
 async function getRanking(env) {
   await createTableIfNeeded(env);
 
-  const result =
-    await env.DB.prepare(`
-      SELECT
-        user_name,
-        score,
-        created_at
-      FROM scores
-      ORDER BY
-        score DESC,
-        created_at ASC
-      LIMIT 20
-    `).all();
+  const currentWeek = getJapanWeek();
+  const reads = [];
 
+  for (const board of boardNames) {
+    const isSpeedrun = board.startsWith("Speedrun_");
+    const week = isSpeedrun ? currentWeek : "Permanent";
+    const direction = isSpeedrun ? "ASC" : "DESC";
+    const stmt = env.DB.prepare(`
+      SELECT
+        members,
+        score
+      FROM leaderboard_scores
+      WHERE leaderboard = ? AND week = ?
+      ORDER BY
+        score ${direction},
+        created_at ASC, members ASC
+      LIMIT 20
+    `).bind(board, week);
+    reads.push(stmt);
+}
+const results = await env.DB.batch(reads);
+const ranking = [];
+for (const result of results) {
+  const rows = result.results;
+  for (const row of rows) {
+    row.members = JSON.parse(row.members);
+  }
+  ranking.push(rows);
+}
   return json({
     ok: true,
-    ranking: result.results
+    week: currentWeek,
+    ranking: ranking
   });
 }
 
@@ -270,10 +312,14 @@ async function getRanking(env) {
 // 既に存在する場合は何もしません。
 async function createTableIfNeeded(env) {
   await env.DB.prepare(`
-    CREATE TABLE IF NOT EXISTS scores (
-      user_name TEXT PRIMARY KEY,
-      score INTEGER NOT NULL,
-      created_at TEXT NOT NULL
+    CREATE TABLE IF NOT EXISTS leaderboard_scores (
+      leaderboard TEXT NOT NULL,
+      members TEXT NOT NULL,
+      score Integer NOT NULL CHECK (score >= 0),
+      week TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+      PRIMARY KEY (leaderboard, week, members)
     )
   `).run();
 }
