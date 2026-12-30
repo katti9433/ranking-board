@@ -1,5 +1,5 @@
 {
-  "name": "名前",
+  "name": "ranking-board",
   "version": "1.0.0",
   "scripts": {
     "deploy": "wrangler deploy"
