@@ -1,3 +1,6 @@
 name = 'ranking-board'
 main = "src/index.js"
 compatibility_date = "2025-01-01"
+[[d1_databases]]
+binding = "DB"
+database_id = "6cef5eaa-1371-4606-ae96-a7cdd857d3c5"
