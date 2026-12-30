@@ -23,7 +23,7 @@ export default {
 
 // Unity側とCloudflare側で同じ値にしてください。
 // これが違うとtokenを復号・検証できません。
-const SECRET = "secretKey"; // 好きな暗号キー(例：ANGOU_KEY)
+const SECRET = "K_world_W"; // 好きな暗号キー(例：ANGOU_KEY)
 
 const boardNames = [
   "Level",
